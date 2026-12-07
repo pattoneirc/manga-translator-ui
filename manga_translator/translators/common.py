@@ -1939,10 +1939,8 @@ class CommonTranslator(InfererModule):
                 
                 # AI 断句逻辑：获取 original_region_count
                 if enable_ai_break:
-                    region_count = 1
-                    # 尝试从 text_regions 获取
-                    if text_regions and region_idx < len(text_regions):
-                        region_count = CommonTranslator._resolve_region_line_count(text_regions[region_idx])
+                    region = text_regions[region_idx] if (text_regions and region_idx < len(text_regions)) else None
+                    region_count = CommonTranslator._resolve_region_line_count(region) if region is not None else 1
                     
                     # 如果获取失败（比如纯文本模式下 text_regions 为空），回退到数换行符
                     if region_count == 1 and text:
@@ -2029,39 +2027,31 @@ class CommonTranslator(InfererModule):
 
         # 提取每个翻译对应的区域数
         region_counts = []
-        single_region_indices = []  # 已确认是单区域（region_count < 2）的翻译下标
+        single_region_indices = []  # 已确认应严格按 N=1 清理断句标记的翻译下标
+
+        resolved_regions = []
         if ctx and hasattr(ctx, 'text_regions') and ctx.text_regions:
             for idx in range(len(translations)):
-                # 确定实际的region索引
-                if batch_indices and idx < len(batch_indices):
-                    region_idx = batch_indices[idx]
-                else:
-                    region_idx = idx
-
-                if region_idx < len(ctx.text_regions):
-                    region = ctx.text_regions[region_idx]
-                    region_count = CommonTranslator._resolve_region_line_count(region)
-                    region_counts.append(region_count)
-                    if region_count < 2:
-                        single_region_indices.append(idx)
-                else:
-                    region_counts.append(1)  # 默认为1
+                region_idx = batch_indices[idx] if (batch_indices and idx < len(batch_indices)) else idx
+                resolved_regions.append(ctx.text_regions[region_idx] if region_idx < len(ctx.text_regions) else None)
         elif batch_data:
-            # HQ翻译器使用batch_data
+            # HQ翻译器使用batch_data（多页批次时按顺序展开）
+            batch_regions = [
+                region
+                for data in batch_data
+                if isinstance(data, dict)
+                for region in (data.get('text_regions') or [])
+            ]
             for idx in range(len(translations)):
-                region_idx = idx
-                for data in batch_data:
-                    if 'text_regions' in data and data['text_regions'] and region_idx < len(data['text_regions']):
-                        region = data['text_regions'][region_idx]
-                        region_count = CommonTranslator._resolve_region_line_count(region)
-                        region_counts.append(region_count)
-                        if region_count < 2:
-                            single_region_indices.append(idx)
-                        break
-                else:
-                    region_counts.append(1)
+                resolved_regions.append(batch_regions[idx] if idx < len(batch_regions) else None)
         else:
-            region_counts = [1] * len(translations)  # 默认都为1
+            resolved_regions = [None] * len(translations)
+
+        for idx, region in enumerate(resolved_regions):
+            region_count = CommonTranslator._resolve_region_line_count(region) if region is not None else 1
+            region_counts.append(region_count)
+            if region_count < 2:
+                single_region_indices.append(idx)
 
         # 单区域清理（与「AI断句检查」开关无关，只依赖 AI 断句开启）：
         # 模型不遵守 N=1 规则返回 [BR]/<br>/【BR】 时，统一清理成单行，

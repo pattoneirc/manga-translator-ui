@@ -34,6 +34,7 @@ from .utils import (
     is_valuable_text,
     load_image,
     open_pil_image,
+    resolve_effective_region_line_count,
     save_pil_image,
     sort_regions,
     visualize_textblocks,
@@ -3251,14 +3252,7 @@ class MangaTranslator:
 
     @staticmethod
     def _get_context_region_count(region: Any) -> int:
-        lines = getattr(region, 'lines', None)
-        if lines is None:
-            return 1
-
-        try:
-            return max(int(len(lines)), 1)
-        except TypeError:
-            return 1
+        return resolve_effective_region_line_count(region)
 
     def _build_page_context_entries(self, ctx: Context) -> List[dict]:
         entries = []
