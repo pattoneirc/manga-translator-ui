@@ -6,6 +6,7 @@ Koharu Layout HighRes (RF-DETR Seg 2XL, 1920px) 漫画版面与文本实例分�
 """
 
 import json
+import math
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from ..utils import Quadrilateral, build_det_rearrange_plan, det_rearrange_patch_array
+from .block_typography import analyze_block_typography
 from .common import OfflineDetector
 
 
@@ -769,14 +771,19 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         scale_ref = float(max(img_h, img_w)) / 1024.0
         pad_reach = reach + 1
         side_pad = max(pad_reach, min(line, int(round(36.0 * scale_ref))))
-        if (by1 - by0) >= (bx1 - bx0):
+        is_vertical = (by1 - by0) >= (bx1 - bx0)
+        if is_vertical:
             lined = (bx0, max(0, by0 - line), bx1, min(img_h, by1 + line))
+            lined_head = (bx0, lined[1], bx1, by1)
+            lined_tail = (bx0, by0, bx1, lined[3])
             left = max(0, min(blk_x - pad_reach, bx0 - side_pad))
             right = min(img_w, max(blk_x + blk_w + pad_reach, bx1 + side_pad))
             top = max(0, min(blk_y - pad_reach, lined[1] - pad_reach))
             bottom = min(img_h, max(blk_y + blk_h + pad_reach, lined[3] + pad_reach))
         else:
             lined = (max(0, bx0 - line), by0, min(img_w, bx1 + line), by1)
+            lined_head = (lined[0], by0, bx1, by1)
+            lined_tail = (bx0, by0, lined[2], by1)
             left = max(0, min(blk_x - pad_reach, lined[0] - pad_reach))
             right = min(img_w, max(blk_x + blk_w + pad_reach, lined[2] + pad_reach))
             top = max(0, min(blk_y - pad_reach, by0 - side_pad))
@@ -864,7 +871,10 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         edges_u8 = cv2.dilate(all_ink_u8, np.ones((5, 5), dtype=np.uint8))
         not_edges_u8 = cv2.bitwise_not(edges_u8)
 
-        def _is_plain_paper(rect_page: Tuple[int, int, int, int]) -> bool:
+        def _is_plain_paper(
+            rect_page: Tuple[int, int, int, int],
+            restrict_mask: Optional[np.ndarray] = None,
+        ) -> bool:
             rx0 = max(0, rect_page[0] - left)
             ry0 = max(0, rect_page[1] - top)
             rx1 = min(crop_w, rect_page[2] - left)
@@ -872,6 +882,8 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if rx1 <= rx0 or ry1 <= ry0:
                 return False
             sub_mask = not_edges_u8[ry0:ry1, rx0:rx1]
+            if restrict_mask is not None:
+                sub_mask = cv2.bitwise_and(sub_mask, restrict_mask[ry0:ry1, rx0:rx1])
             cnt = cv2.countNonZero(sub_mask)
             if cnt < 16:
                 return False
@@ -912,6 +924,30 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 if counts[best_id] > 0:
                     own_paper_id = best_id
 
+            own_paper_u8 = (
+                np.where(paper_labels == own_paper_id, np.uint8(255), np.uint8(0))
+                if own_paper_id > 0
+                else None
+            )
+
+            # 贴边小气泡一端探出气泡外时，在自身纸底连通域内分别校验行首/行尾是否为纯底（仅进 mask，不在此处扩 bbox）
+            plain_head = plain_line
+            plain_tail = plain_line
+            if not plain_line and plain_box and own_paper_u8 is not None:
+                paper_restrict = own_paper_u8
+                if bubble_crop is not None:
+                    inside_cnt = int(np.count_nonzero(inside))
+                    if inside_cnt > 0 and float(np.count_nonzero(inside & bubble_crop)) >= 0.70 * float(inside_cnt):
+                        paper_restrict = cv2.bitwise_and(
+                            own_paper_u8,
+                            np.where(bubble_crop, np.uint8(255), np.uint8(0)),
+                        )
+                plain_head = _is_plain_paper(lined_head, restrict_mask=paper_restrict)
+                plain_tail = _is_plain_paper(lined_tail, restrict_mask=paper_restrict)
+
+            hx0_l, hy0_l, hx1_l, hy1_l = lined_head[0] - left, lined_head[1] - top, lined_head[2] - left, lined_head[3] - top
+            tx0_l, ty0_l, tx1_l, ty1_l = lined_tail[0] - left, lined_tail[1] - top, lined_tail[2] - left, lined_tail[3] - top
+
             pieces_n, pieces_labels, pieces_stats, _ = cv2.connectedComponentsWithStats(all_ink_u8, connectivity=8)
             if pieces_n > 1:
                 box_inside = inside[by0_c:by1_c, bx0_c:bx1_c]
@@ -920,11 +956,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                 held_lut[0] = False
 
                 on_own_lut = np.zeros(pieces_n, dtype=bool)
-                if own_paper_id > 0:
+                if own_paper_u8 is not None:
                     cross3 = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
-                    own_dilated = cv2.dilate(
-                        np.where(paper_labels == own_paper_id, np.uint8(255), np.uint8(0)), cross3
-                    ) > 0
+                    own_dilated = cv2.dilate(own_paper_u8, cross3) > 0
                     own_vals = pieces_labels[own_dilated]
                     if own_vals.size > 0:
                         on_own_lut = np.bincount(own_vals, minlength=pieces_n) > 0
@@ -940,12 +974,14 @@ class KoharuLayoutHighresDetector(OfflineDetector):
                     if max(pw, ph) > line:
                         continue
                     leaves_box = (px < bx0_c) or (py < by0_c) or (px + pw > bx1_c) or (py + ph > by1_c)
-                    leaves_line = (px < lx0_c) or (py < ly0_c) or (px + pw > lx1_c) or (py + ph > ly1_c)
+                    in_plain_line = (
+                        (plain_line and not (px < lx0_c or py < ly0_c or px + pw > lx1_c or py + ph > ly1_c))
+                        or (plain_head and not (px < hx0_l or py < hy0_l or px + pw > hx1_l or py + ph > hy1_l))
+                        or (plain_tail and not (px < tx0_l or py < ty0_l or px + pw > tx1_l or py + ph > ty1_l))
+                    )
                     whole = plain_box and bool(held_lut[pid])
-                    if whole or (
-                        (plain_box and not leaves_box)
-                        or (plain_line and not leaves_line and bool(on_own_lut[pid]))
-                    ):
+
+                    if whole or (plain_box and not leaves_box) or (in_plain_line and bool(on_own_lut[pid])):
                         keep_lut[pid] = True
                     if whole:
                         hx0 = min(hx0, px)
@@ -1393,6 +1429,151 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             if max_ov >= 0.05:
                 cls._tighten_trimmed_bbox(it, competing, img_h=img_h, img_w=img_w)
 
+    @classmethod
+    def _expand_clipped_line_ends(
+        cls,
+        items: List[_DetItem],
+        img_h: int,
+        img_w: int,
+        bubble_mask: Optional[np.ndarray] = None,
+    ) -> None:
+        """对齐 D:\\koharu layers.rs：在互斥切分与拟声词去重之后，基于真实单字字号与排布方向，
+        将 _extract_page_ink 在行首/行尾纯底补回且无邻框冲突的漏字同步纳入 text 的 bbox，
+        避免下游 OCR 截字以及 MTU mask_refinement 丢弃框外独立连通域。
+        """
+        lettering = [it for it in items if it.label in ("text", "onomatopoeia")]
+        if not lettering or img_h <= 0 or img_w <= 0:
+            return
+        has_bmask = (
+            bubble_mask is not None
+            and getattr(bubble_mask, "ndim", 0) >= 2
+            and bubble_mask.shape[0] >= img_h
+            and bubble_mask.shape[1] >= img_w
+        )
+        orig_bboxes = [it.bbox.copy() for it in lettering]
+        exp_pad = max(1, min(4, int(round(2.0 * float(max(img_h, img_w)) / 1024.0))))
+
+        def _sq_dist(b: np.ndarray, cx: float, cy: float) -> float:
+            dx = max(float(b[0]) - cx, cx - float(b[2]), 0.0)
+            dy = max(float(b[1]) - cy, cy - float(b[3]), 0.0)
+            return dx * dx + dy * dy
+
+        for idx, it in enumerate(lettering):
+            if it.label != "text" or it.ink_mask is None or it.ink_mask.size == 0 or it.mask.size == 0:
+                continue
+            bx0 = max(0, int(np.floor(float(it.bbox[0]))))
+            by0 = max(0, int(np.floor(float(it.bbox[1]))))
+            bx1 = min(img_w, max(bx0 + 1, int(np.ceil(float(it.bbox[2])))))
+            by1 = min(img_h, max(by0 + 1, int(np.ceil(float(it.bbox[3])))))
+
+            ox0, oy0 = max(it.ink_x, it.mask_x), max(it.ink_y, it.mask_y)
+            ox1 = min(it.ink_x + it.ink_mask.shape[1], it.mask_x + it.mask.shape[1])
+            oy1 = min(it.ink_y + it.ink_mask.shape[0], it.mask_y + it.mask.shape[0])
+            if ox1 <= ox0 or oy1 <= oy0 or (ox0 >= bx0 and oy0 >= by0 and ox1 <= bx1 and oy1 <= by1):
+                continue
+
+            surv_ink = (
+                (it.ink_mask[oy0 - it.ink_y : oy1 - it.ink_y, ox0 - it.ink_x : ox1 - it.ink_x] > 0)
+                & (it.mask[oy0 - it.mask_y : oy1 - it.mask_y, ox0 - it.mask_x : ox1 - it.mask_x] > 0)
+            )
+            in_x0, in_y0, in_x1, in_y1 = max(ox0, bx0), max(oy0, by0), min(ox1, bx1), min(oy1, by1)
+            if in_x1 <= in_x0 or in_y1 <= in_y0:
+                continue
+            box_ink = surv_ink[in_y0 - oy0 : in_y1 - oy0, in_x0 - ox0 : in_x1 - ox0]
+            box_ink_cnt = int(np.count_nonzero(box_ink))
+            if box_ink_cnt == 0 or int(np.count_nonzero(surv_ink)) <= box_ink_cnt:
+                continue
+            if has_bmask and float(np.count_nonzero(box_ink & (bubble_mask[in_y0:in_y1, in_x0:in_x1] > 0))) < 0.70 * float(box_ink_cnt):
+                continue
+
+            est_fs, est_dir, _, _ = cls._estimate_typography_metrics(it, img_h, img_w)
+            est_fs = max(6.0, float(est_fs))
+            is_v = est_dir == "v"
+            reach = max(8, int(round(1.50 * est_fs)))
+            wx0, wy0 = (bx0, max(0, by0 - reach)) if is_v else (max(0, bx0 - reach), by0)
+            wx1, wy1 = (bx1, min(img_h, by1 + reach)) if is_v else (min(img_w, bx1 + reach), by1)
+
+            n_cc, cc_labels, stats, _ = cv2.connectedComponentsWithStats(
+                np.where(surv_ink, np.uint8(255), np.uint8(0)), connectivity=8
+            )
+            if n_cc <= 1:
+                continue
+
+            max_glyph = max(10, int(round(1.35 * est_fs)))
+            min_area = max(4, int(round(0.01 * est_fs * est_fs)))
+            max_gap = max(6, int(round(0.60 * est_fs)))
+            cross_pad = max(2, int(round(0.25 * est_fs)))
+            others = [orig_bboxes[j] for j in range(len(lettering)) if j != idx]
+
+            head_cands: List[Tuple[int, int, int, int, int]] = []
+            tail_cands: List[Tuple[int, int, int, int, int]] = []
+            for cid in range(1, n_cc):
+                px, py = int(stats[cid, cv2.CC_STAT_LEFT]), int(stats[cid, cv2.CC_STAT_TOP])
+                pw, ph = int(stats[cid, cv2.CC_STAT_WIDTH]), int(stats[cid, cv2.CC_STAT_HEIGHT])
+                area = int(stats[cid, cv2.CC_STAT_AREA])
+                gx0, gy0, gx1, gy1 = ox0 + px, oy0 + py, ox0 + px + pw, oy0 + py + ph
+                if area < min_area or max(pw, ph) > max_glyph or gx0 < wx0 or gy0 < wy0 or gx1 > wx1 or gy1 > wy1:
+                    continue
+                is_head = (gy0 < by0) if is_v else (gx0 < bx0)
+                is_tail = (gy1 > by1) if is_v else (gx1 > bx1)
+                if not (is_head or is_tail):
+                    continue
+                if has_bmask:
+                    sub_cc = cc_labels[py : py + ph, px : px + pw] == cid
+                    if float(np.count_nonzero(sub_cc & (bubble_mask[gy0:gy1, gx0:gx1] > 0))) < 0.90 * float(area):
+                        continue
+                gcx, gcy = 0.5 * float(gx0 + gx1), 0.5 * float(gy0 + gy1)
+                self_d2 = _sq_dist(it.bbox, gcx, gcy)
+                if any(
+                    (gx0 < float(ob[2]) and gx1 > float(ob[0]) and gy0 < float(ob[3]) and gy1 > float(ob[1]))
+                    or _sq_dist(ob, gcx, gcy) <= self_d2
+                    for ob in others
+                ):
+                    continue
+                if is_head:
+                    head_cands.append((cid, gx0, gy0, gx1, gy1))
+                if is_tail:
+                    tail_cands.append((cid, gx0, gy0, gx1, gy1))
+
+            if not head_cands and not tail_cands:
+                continue
+
+            # 2D 掩码逐段推进：要求跨行轴与框内已有列/行对齐且沿行进方向间距 <= 0.60 * est_fs
+            acc = np.zeros_like(surv_ink, dtype=bool)
+            acc[in_y0 - oy0 : in_y1 - oy0, in_x0 - ox0 : in_x1 - ox0] = box_ink
+            acc_v = acc if is_v else acc.T  # 零拷贝视图：统一为 axis=0 沿行进方向、axis=1 跨行方向
+            new_box = [float(v) for v in it.bbox]
+            along_lo, along_hi = (wy0, wy1) if is_v else (wx0, wx1)
+
+            for is_head_side, cands in ((True, head_cands), (False, tail_cands)):
+                if not cands:
+                    continue
+                cands.sort(
+                    key=lambda t: (t[4] if is_v else t[3]) if is_head_side else (t[2] if is_v else t[1]),
+                    reverse=is_head_side,
+                )
+                for cid, gx0, gy0, gx1, gy1 in cands:
+                    a0, a1 = (gy0 - oy0, gy1 - oy0) if is_v else (gx0 - ox0, gx1 - ox0)
+                    c0, c1 = (gx0 - ox0, gx1 - ox0) if is_v else (gy0 - oy0, gy1 - oy0)
+                    sc0, sc1 = max(0, c0 - cross_pad), min(acc_v.shape[1], c1 + cross_pad)
+                    band = acc_v[max(0, a0) :, sc0:sc1] if is_head_side else acc_v[: max(0, a1), sc0:sc1]
+                    nz = np.flatnonzero(band.any(axis=1))
+                    if nz.size == 0:
+                        continue
+                    gap = max(0, (max(0, a0) + int(nz[0])) - a1) if is_head_side else max(0, a0 - (int(nz[-1]) + 1))
+                    if gap > max_gap:
+                        continue
+                    acc[gy0 - oy0 : gy1 - oy0, gx0 - ox0 : gx1 - ox0] |= (
+                        cc_labels[gy0 - oy0 : gy1 - oy0, gx0 - ox0 : gx1 - ox0] == cid
+                    )
+                    ax_idx = (1 if is_head_side else 3) if is_v else (0 if is_head_side else 2)
+                    if is_head_side:
+                        new_box[ax_idx] = min(new_box[ax_idx], float(max(along_lo, (gy0 if is_v else gx0) - exp_pad)))
+                    else:
+                        new_box[ax_idx] = max(new_box[ax_idx], float(min(along_hi, (gy1 if is_v else gx1) + exp_pad)))
+
+            it.bbox = np.array(new_box, dtype=np.float32)
+
     @staticmethod
     def _compose_union_mask(items: List[_DetItem], img_h: int, img_w: int) -> np.ndarray:
         canvas = np.zeros((img_h, img_w), dtype=np.uint8)
@@ -1830,404 +2011,42 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         return tol_share >= cls._SFX_EXEMPT_TOL_IN_BUBBLE_RATIO
 
     @classmethod
+    def _analyze_typography(
+        cls,
+        item: _DetItem,
+        img_h: int = 0,
+        img_w: int = 0,
+    ) -> Tuple[float, str, int, Optional[List[Quadrilateral]], float, Optional[np.ndarray]]:
+        """委托通用排版模块 block_typography 估算字号、方向、行列数、单行子框、倾角与旋转框。"""
+        res = analyze_block_typography(
+            item.bbox,
+            item.mask,
+            item.mask_x,
+            item.mask_y,
+            ink_mask=item.ink_mask,
+            ink_x=item.ink_x,
+            ink_y=item.ink_y,
+            score=float(item.score),
+            img_h=img_h,
+            img_w=img_w,
+        )
+        return (
+            res.font_size,
+            res.direction,
+            res.line_count,
+            res.sub_textlines,
+            res.tilt_deg,
+            res.rotated_pts,
+        )
+
+    @classmethod
     def _estimate_typography_metrics(
         cls,
         item: _DetItem,
         img_h: int = 0,
         img_w: int = 0,
     ) -> Tuple[float, str, int, Optional[List[Quadrilateral]]]:
-        """基于字形掩码的跨行投影轮廓同时估算：
-        1. 真实单字字号（取不小于中位宽度行的加权中位数，避免整块多行框字号虚高）；
-        2. 文本排版方向（'v' / 'h'），可准确识别“宽大于高的多列短竖排气泡”；
-        3. 估算的原始列数/行数（过滤窄注音/振假名），供下游 AI 断句与竖排顶格对齐；
-        4. 按主列/主行切出的单行子框列表（按阅读顺序排列），仅在下游选用 48px/32px/paddleocr
-           等单行 OCR 时按需启用，块级 OCR 保持整块输入不变。
-        """
-        bw = max(1.0, float(item.bbox[2] - item.bbox[0]))
-        bh = max(1.0, float(item.bbox[3] - item.bbox[1]))
-        fallback = min(bw, bh)
-        default_dir = "v" if bh >= bw else "h"
-        if item.mask.size == 0:
-            return fallback, default_dir, 1, None
-
-        # 优先使用未膨胀的原图字形墨迹掩码（并与 disjoint 清洗后的 item.mask 求交），
-        # 这样振假名与正文字列之间保留清晰缝隙，不会被膨胀粘连成单列。
-        source_mask = item.mask
-        src_x0, src_y0 = item.mask_x, item.mask_y
-        if item.ink_mask is not None and item.ink_mask.size > 0:
-            ix0, iy0 = item.ink_x, item.ink_y
-            ix1, iy1 = ix0 + item.ink_mask.shape[1], iy0 + item.ink_mask.shape[0]
-            mx0, my0 = item.mask_x, item.mask_y
-            mx1, my1 = mx0 + item.mask.shape[1], my0 + item.mask.shape[0]
-            ox0, oy0 = max(ix0, mx0), max(iy0, my0)
-            ox1, oy1 = min(ix1, mx1), min(iy1, my1)
-            if ox1 > ox0 and oy1 > oy0:
-                inter = (
-                    (item.ink_mask[oy0 - iy0 : oy1 - iy0, ox0 - ix0 : ox1 - ix0] > 0)
-                    & (item.mask[oy0 - my0 : oy1 - my0, ox0 - mx0 : ox1 - mx0] > 0)
-                )
-                if np.any(inter):
-                    source_mask = np.where(inter, np.uint8(255), np.uint8(0))
-                    src_x0, src_y0 = ox0, oy0
-
-        # 将投影统计与单行切分严格限定在当前 bbox（含少量边缘容差）范围内，
-        # 防止大块纯白底页面上 _extract_page_ink 沿 plain_line 误吸入的远处其他段落污染行数与 sub_quads。
-        scale_clip = (float(max(img_h, img_w)) / 1024.0) if (img_h > 0 and img_w > 0) else 1.0
-        bbox_pad = max(4, min(24, int(round(4.0 * scale_clip))))
-        bx0_clip = int(np.floor(float(item.bbox[0]))) - bbox_pad
-        by0_clip = int(np.floor(float(item.bbox[1]))) - bbox_pad
-        bx1_clip = int(np.ceil(float(item.bbox[2]))) + bbox_pad
-        by1_clip = int(np.ceil(float(item.bbox[3]))) + bbox_pad
-        cx0 = max(src_x0, bx0_clip)
-        cy0 = max(src_y0, by0_clip)
-        cx1 = min(src_x0 + source_mask.shape[1], bx1_clip)
-        cy1 = min(src_y0 + source_mask.shape[0], by1_clip)
-        if cx1 > cx0 and cy1 > cy0 and (
-            cx0 > src_x0
-            or cy0 > src_y0
-            or cx1 < src_x0 + source_mask.shape[1]
-            or cy1 < src_y0 + source_mask.shape[0]
-        ):
-            clipped = source_mask[cy0 - src_y0 : cy1 - src_y0, cx0 - src_x0 : cx1 - src_x0]
-            if np.any(clipped):
-                source_mask = clipped
-                src_x0, src_y0 = cx0, cy0
-
-        mask_bin = (source_mask > 0).astype(np.uint32)
-        mh, mw = mask_bin.shape[:2]
-        if mh < 4 or mw < 4:
-            return fallback, default_dir, 1, None
-
-        def _make_run(profile: np.ndarray, axis_is_col: bool, s: int, e: int) -> Optional[Tuple[int, int, float, int]]:
-            if e <= s:
-                return None
-            breadth = e - s
-            ink = int(profile[s:e].sum())
-            if ink <= 0:
-                return None
-            slice_any = mask_bin[:, s:e].any(axis=1) if axis_is_col else mask_bin[s:e, :].any(axis=0)
-            nz = np.flatnonzero(slice_any)
-            length_along = float(int(nz[-1]) - int(nz[0]) + 1) if nz.size > 0 else 0.0
-            return (s, breadth, length_along, ink)
-
-        def _extract_runs(axis_is_col: bool) -> Tuple[np.ndarray, List[Tuple[int, int, float, int]]]:
-            """两阶段局部峰值切分，返回 (profile, [(start, breadth, length_along, ink_count), ...])：
-            1. 先按低噪声门限切出彼此分离的候选段，避免长列的高 peak 削薄或吞掉 1~2 字短列；
-            2. 再在每个候选段内部按自身局部峰值 seg_peak // 8 切开微弱粘连桥，保持振假名与噪点抑制能力。
-            """
-            profile = mask_bin.sum(axis=0) if axis_is_col else mask_bin.sum(axis=1)
-            peak = int(profile.max()) if profile.size else 0
-            if peak <= 0:
-                return profile, []
-
-            low_gap = min(2, peak // 32)
-            raw_segments: List[Tuple[int, int]] = []
-            seg_start: Optional[int] = None
-            prof_list = profile.tolist()
-            for i, val in enumerate(prof_list + [0]):
-                if val > low_gap and seg_start is None:
-                    seg_start = i
-                elif val <= low_gap and seg_start is not None:
-                    raw_segments.append((seg_start, i))
-                    seg_start = None
-
-            runs: List[Tuple[int, int, float, int]] = []
-            for seg_s, seg_e in raw_segments:
-                seg_slice = profile[seg_s:seg_e]
-                seg_peak = int(seg_slice.max())
-                if seg_peak <= 0:
-                    continue
-                # 用第 90 百分位抑制「ー/――/！」等细长竖笔造成的针状尖峰，
-                # 防止单列短字（如「ふっー」）被过高的 seg_gap 拦腰切成 2 列并拉崩字号。
-                seg_ref = int(np.percentile(seg_slice, 90)) if seg_slice.size >= 10 else seg_peak
-                seg_gap = seg_ref // 8
-                sub_spans: List[Tuple[int, int]] = []
-                sub_start: Optional[int] = None
-                for offset, val in enumerate(prof_list[seg_s:seg_e] + [0]):
-                    if val > seg_gap and sub_start is None:
-                        sub_start = seg_s + offset
-                    elif val <= seg_gap and sub_start is not None:
-                        sub_spans.append((sub_start, seg_s + offset))
-                        sub_start = None
-                # 同一连通段内若切出多个子段，仅在谷底明显低于两侧较小峰值（<= 1/6）时保留切分，
-                # 避免宽竖杠尖峰把单字连续笔画的浅谷误切为多列。
-                if len(sub_spans) >= 2:
-                    merged_spans: List[Tuple[int, int]] = [sub_spans[0]]
-                    for cs, ce in sub_spans[1:]:
-                        ps, pe = merged_spans[-1]
-                        left_pk = int(profile[ps:pe].max())
-                        right_pk = int(profile[cs:ce].max())
-                        valley_min = int(profile[pe:cs].min()) if cs > pe else 0
-                        if valley_min > min(left_pk, right_pk) // 6:
-                            merged_spans[-1] = (ps, ce)
-                        else:
-                            merged_spans.append((cs, ce))
-                    sub_spans = merged_spans
-                for ss, se in sub_spans:
-                    run = _make_run(profile, axis_is_col, ss, se)
-                    if run is not None:
-                        runs.append(run)
-            return profile, runs
-
-        def _split_wide_runs(
-            runs: List[Tuple[int, int, float, int]],
-            profile: np.ndarray,
-            axis_is_col: bool,
-            ref_size: float,
-            depth: int = 0,
-        ) -> List[Tuple[int, int, float, int]]:
-            """当多列气泡中已有正常列宽参考 ref_size，但局部两列被振假名/微斜粘连成 >= 1.9x 宽 run 时，
-            在内部深谷处切开；单 run（无可靠参考列宽）不调用，避免误切「川/門/い」等双竖笔单列。
-            """
-            if depth >= 4 or ref_size < 6.0:
-                return runs
-            out: List[Tuple[int, int, float, int]] = []
-            margin = max(2, int(round(0.45 * ref_size)))
-            min_half_breadth = max(2.0, 0.55 * ref_size)
-            for run in runs:
-                s, b, _, _ = run
-                if float(b) < 1.90 * ref_size or b <= 2 * margin + 1:
-                    out.append(run)
-                    continue
-                seg = profile[s : s + b].astype(np.float32)
-                if seg.size >= 5:
-                    smooth = np.convolve(seg, np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="same")
-                else:
-                    smooth = seg
-                search = smooth[margin : b - margin]
-                if search.size == 0:
-                    out.append(run)
-                    continue
-                v_rel = margin + int(np.argmin(search))
-                v_val = float(smooth[v_rel])
-                left_peak = float(smooth[:v_rel].max()) if v_rel > 0 else 0.0
-                right_peak = float(smooth[v_rel + 1 :].max()) if v_rel + 1 < b else 0.0
-                side_min_peak = min(left_peak, right_peak)
-                if side_min_peak <= 0.0 or v_val > 0.35 * side_min_peak:
-                    out.append(run)
-                    continue
-
-                cut_gap = max(v_val, 0.125 * side_min_peak)
-                l_end = v_rel
-                while l_end > 0 and float(smooth[l_end - 1]) <= cut_gap:
-                    l_end -= 1
-                r_start = v_rel + 1
-                while r_start < b and float(smooth[r_start]) <= cut_gap:
-                    r_start += 1
-
-                left_run = _make_run(profile, axis_is_col, s, s + l_end)
-                right_run = _make_run(profile, axis_is_col, s + r_start, s + b)
-                if (
-                    left_run is None
-                    or right_run is None
-                    or float(left_run[1]) < min_half_breadth
-                    or float(right_run[1]) < min_half_breadth
-                ):
-                    out.append(run)
-                    continue
-                out.extend(_split_wide_runs([left_run, right_run], profile, axis_is_col, ref_size, depth + 1))
-            return out
-
-        def _weighted_median_run(runs: List[Tuple[int, int, float, int]]) -> Optional[Tuple[int, int, float, int]]:
-            if not runs:
-                return None
-            ordered = sorted(runs, key=lambda r: (r[1], r[3]))
-            total = sum(r[3] for r in ordered)
-            seen = 0
-            for run in ordered:
-                seen += run[3]
-                if 2 * seen >= total:
-                    return run
-            return ordered[-1]
-
-        def _median_gap(runs: List[Tuple[int, int, float, int]]) -> float:
-            if len(runs) < 2:
-                return 0.0
-            gaps = sorted(float(runs[i + 1][0] - (runs[i][0] + runs[i][1])) for i in range(len(runs) - 1))
-            n = len(gaps)
-            return gaps[n // 2] if n % 2 == 1 else 0.5 * (gaps[n // 2 - 1] + gaps[n // 2])
-
-        col_profile, col_runs = _extract_runs(axis_is_col=True)
-        row_profile, row_runs = _extract_runs(axis_is_col=False)
-
-        mid_col_run = _weighted_median_run(col_runs)
-        mid_row_run = _weighted_median_run(row_runs)
-        broad_cols = [r for r in col_runs if mid_col_run is not None and 2 * r[1] > mid_col_run[1]]
-        broad_rows = [r for r in row_runs if mid_row_run is not None and 2 * r[1] > mid_row_run[1]]
-        col_gap = _median_gap(broad_cols)
-        row_gap = _median_gap(broad_rows)
-        med_broad_col = _weighted_median_run(broad_cols)
-        med_broad_row = _weighted_median_run(broad_rows)
-
-        def _count_col_v_segments(col_run: Tuple[int, int, float, int]) -> int:
-            s, b, _, _ = col_run
-            if b <= 0:
-                return 0
-            row_any = mask_bin[:, s : s + b].any(axis=1).tolist()
-            min_seg_h = max(2, int(round(0.30 * float(b))))
-            cnt = 0
-            seg_len = 0
-            for v in row_any + [False]:
-                if v:
-                    seg_len += 1
-                elif seg_len > 0:
-                    if seg_len >= min_seg_h:
-                        cnt += 1
-                    seg_len = 0
-            return cnt
-
-        # 方向判定：默认按高宽比；
-        # 1. 对“宽大于高的多列短竖排气泡”（列长 >= 3 字、列间距 >= 1.5x 行距，且半数以上宽列内
-        #    确有 >=2 段垂直字符分段，排除单行窄体英文/汉字大标题如 "Twilight Obscura"）纠正为竖排；
-        # 2. 对“高大于宽的密集多行横排块”（>=5 条清晰水平行、列投影糊成 >=4 倍行高的宽块、
-        #    每行宽度 >= 5 字且行长宽比 > 列长宽比）纠正为横排，避免误伤正常日漫竖排气泡与 2~3 列白描边竖排独白。
-        vertical = bh >= bw
-        if (
-            not vertical
-            and med_broad_col is not None
-            and len(broad_cols) >= 2
-            and med_broad_col[2] >= 3.0 * float(med_broad_col[1])
-            and col_gap > row_gap
-            and col_gap >= 1.5 * row_gap
-        ):
-            stacked_cols = sum(1 for r in broad_cols if _count_col_v_segments(r) >= 2)
-            if stacked_cols >= max(2, (len(broad_cols) + 1) // 2):
-                vertical = True
-        elif (
-            vertical
-            and med_broad_row is not None
-            and med_broad_col is not None
-            and len(broad_rows) >= 5
-            and med_broad_row[1] > 0
-            and med_broad_col[1] > 0
-        ):
-            row_h = float(med_broad_row[1])
-            col_w = float(med_broad_col[1])
-            row_aspect = float(med_broad_row[2]) / row_h
-            col_aspect = float(med_broad_col[2]) / col_w
-            if (
-                row_gap >= max(2.0, 0.15 * row_h)
-                and row_gap > col_gap
-                and row_gap >= 1.5 * col_gap
-                and col_w >= 4.0 * row_h
-                and row_aspect >= 5.0
-                and row_aspect > col_aspect
-            ):
-                vertical = False
-
-        direction = "v" if vertical else "h"
-        active_profile = col_profile if vertical else row_profile
-        active_runs = col_runs if vertical else row_runs
-        mid_run = _weighted_median_run(active_runs)
-        if mid_run is None or mid_run[1] <= 0:
-            return fallback, direction, 1, None
-        broad = [r for r in active_runs if r[1] >= mid_run[1]]
-        est_run = _weighted_median_run(broad) or mid_run
-        est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
-
-        # 多列气泡中若有局部两列被振假名/紧凑列距粘连成 >=1.9x 宽 run，借助其他正常列宽在深谷处拆回单列
-        if len(active_runs) >= 2:
-            full_along_pre = float(mh if vertical else mw)
-            widest_run = max(active_runs, key=lambda r: (r[1], r[3]))
-            widest_ink = max(1, widest_run[3])
-            widest_density = float(widest_run[3]) / float(max(1, widest_run[1]))
-            split_ref = est_f
-            # 若 3/4/5 列中有 2 列粘连导致 est_f 虚高，选墨量与密度接近完整实列的独立列宽作为参考，
-            # 同时避免把窄振假名误当参考列宽
-            substantial = [
-                float(r[1])
-                for r in active_runs
-                if r[1] >= 8
-                and r[2] >= 0.50 * full_along_pre
-                and float(r[3]) >= 0.25 * float(widest_ink)
-                and (float(r[3]) / float(max(1, r[1]))) >= 0.65 * widest_density
-            ]
-            if substantial:
-                min_sub = min(substantial)
-                if min_sub < split_ref:
-                    split_ref = min_sub
-            split_runs = _split_wide_runs(active_runs, active_profile, vertical, split_ref)
-            if len(split_runs) > len(active_runs):
-                active_runs = split_runs
-                mid_run = _weighted_median_run(active_runs) or mid_run
-                broad = [r for r in active_runs if r[1] >= mid_run[1]]
-                est_run = _weighted_median_run(broad) or mid_run
-                est_f = float(np.clip(float(est_run[1]), min(10.0, fallback), fallback))
-
-        # 先合并同列内被极窄间隙断开的并排符号（如竖排 “!?”、“川”），前提是合并后总宽度不超过单字字号 est_f，
-        # 避免误把振假名并入正文字列。
-        merged_active: List[Tuple[int, int, float, int]] = []
-        max_intra_gap = max(4.0, 0.25 * est_f)
-        for run in active_runs:
-            if merged_active:
-                prev = merged_active[-1]
-                gap_px = float(run[0] - (prev[0] + prev[1]))
-                combined_breadth = (run[0] + run[1]) - prev[0]
-                if gap_px <= max_intra_gap and float(combined_breadth) <= est_f * 1.05:
-                    merged_active[-1] = (
-                        prev[0],
-                        combined_breadth,
-                        max(prev[2], run[2]),
-                        prev[3] + run[3],
-                    )
-                    continue
-            merged_active.append(run)
-
-        # 估算有效主行/列数：过滤窄注音/振假名，同时保留全高细标点列（如纯 “ー…!” 列）
-        full_along = float(mh if vertical else mw)
-        peak_run_ink = max((r[3] for r in merged_active), default=1)
-        main_lines = [
-            r for r in merged_active
-            if float(r[1]) > 0.55 * est_f
-            or (
-                float(r[1]) > 0.35 * est_f
-                and r[2] >= 0.70 * full_along
-                and float(r[3]) >= 0.25 * float(peak_run_ink)
-            )
-        ]
-        line_count = max(1, len(main_lines))
-
-        # 构造按阅读顺序排列的单行子框（竖排从右到左，横排从上到下），供单行 OCR 自动切行复用
-        sub_quads: Optional[List[Quadrilateral]] = None
-        if len(main_lines) >= 2:
-            ordered_lines = sorted(main_lines, key=lambda r: r[0], reverse=vertical)
-            pad_across = min(max(2, int(round(0.08 * est_f))), 5)
-            pad_along = max(2, int(round(0.14 * est_f)))
-            max_x = float(img_w) if img_w > 0 else float(src_x0 + mw + pad_along)
-            max_y = float(img_h) if img_h > 0 else float(src_y0 + mh + pad_along)
-            built: List[Quadrilateral] = []
-            for start, breadth, _, _ in ordered_lines:
-                if vertical:
-                    col_slice = mask_bin[:, start : start + breadth]
-                    nz_y = np.flatnonzero(col_slice.any(axis=1))
-                    if nz_y.size == 0:
-                        continue
-                    sx0 = max(0.0, float(src_x0 + start - pad_across))
-                    sx1 = min(max_x, float(src_x0 + start + breadth + pad_across))
-                    sy0 = max(0.0, float(src_y0 + int(nz_y[0]) - pad_along))
-                    sy1 = min(max_y, float(src_y0 + int(nz_y[-1]) + 1 + pad_along))
-                else:
-                    row_slice = mask_bin[start : start + breadth, :]
-                    nz_x = np.flatnonzero(row_slice.any(axis=0))
-                    if nz_x.size == 0:
-                        continue
-                    sx0 = max(0.0, float(src_x0 + int(nz_x[0]) - pad_along))
-                    sx1 = min(max_x, float(src_x0 + int(nz_x[-1]) + 1 + pad_along))
-                    sy0 = max(0.0, float(src_y0 + start - pad_across))
-                    sy1 = min(max_y, float(src_y0 + start + breadth + pad_across))
-                if sx1 - sx0 < 2.0 or sy1 - sy0 < 2.0:
-                    continue
-                spts = np.round(
-                    np.array([[sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1]], dtype=np.float32)
-                ).astype(np.int32)
-                sq = Quadrilateral(spts, "", float(item.score))
-                sq.font_size = float(est_f)
-                sq.direction = direction
-                sq.assigned_direction = direction
-                built.append(sq)
-            if len(built) >= 2:
-                sub_quads = built
-
+        est_f, direction, line_count, sub_quads, _, _ = cls._analyze_typography(item, img_h, img_w)
         return est_f, direction, line_count, sub_quads
 
     @classmethod
@@ -2372,7 +2191,9 @@ class KoharuLayoutHighresDetector(OfflineDetector):
             color = color_map.get(label, (0, 200, 255))
             pts = quad.pts.astype(np.int32)
             cv2.polylines(debug_img, [pts], True, color, 2)
-            tag = f"{label}:{quad.prob:.2f} (fs={int(round(quad.font_size))})"
+            ang_deg = math.degrees(float(quad.angle)) - 90.0
+            ang_tag = f" a={ang_deg:+.1f}" if abs(ang_deg) >= 3.0 else ""
+            tag = f"{label}:{quad.prob:.2f} (fs={int(round(quad.font_size))}{ang_tag})"
             origin = (int(pts[0][0]), max(15, int(pts[0][1]) - 4))
             cv2.putText(debug_img, tag, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
 
@@ -2537,10 +2358,11 @@ class KoharuLayoutHighresDetector(OfflineDetector):
         elif lettering_to_clean:
             self._clean_lettering_mask(lettering_to_clean[0], image, clean_bubble_mask)
 
-        # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分与重叠框收缩
+        # 3. 拟声词共享字形合并 + 跨类去重（优先 text）+ 像素级重叠字形互斥切分与重叠框收缩 + 行首/行尾漏字扩框
         items = self._merge_onomatopoeia(items, iou_thr=nms_iou)
         items = self._filter_cross_class_text_sfx(items, iou_thr=nms_iou)
         self._disjoint_lettering_masks(items, orig_h, orig_w)
+        self._expand_clipped_line_ends(items, orig_h, orig_w, clean_bubble_mask)
 
         # 4. 收集自带分镜框与气泡掩码（供下游跳过 Kumiko / MangaLens 及原生拟声词过滤保护气泡）
         if want_panels:
@@ -2597,14 +2419,17 @@ class KoharuLayoutHighresDetector(OfflineDetector):
 
         textlines: List[Quadrilateral] = []
         for it in lettering_items:
-            x1, y1, x2, y2 = [float(v) for v in it.bbox]
-            pts = np.round(
-                np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
-            ).astype(np.int32)
+            est_fs, est_dir, est_lines, sub_quads, _, rot_pts = self._analyze_typography(it, orig_h, orig_w)
+            if rot_pts is not None:
+                pts = rot_pts
+            else:
+                x1, y1, x2, y2 = [float(v) for v in it.bbox]
+                pts = np.round(
+                    np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+                ).astype(np.int32)
             if cv2.contourArea(pts) <= 1.0:
                 continue
             quad = Quadrilateral(pts, "", float(it.score))
-            est_fs, est_dir, est_lines, sub_quads = self._estimate_typography_metrics(it, orig_h, orig_w)
             quad.font_size = float(est_fs)
             quad.estimated_font_size = float(est_fs)
             quad.estimated_line_count = int(est_lines)
